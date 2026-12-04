@@ -8,6 +8,7 @@ import { computeProrationFactor, startOfM, startNext } from "./billing/proration
 import { iccid19, queryClientSims } from "./portal/client-sims.ts";
 import { formatTags, parseTags } from "./emnify/tags.ts";
 import { createEmnifyAuth, isEmnifyAuthError } from "./emnify/auth.ts";
+import { createEmnifyRateGate, isEmnifyRateLimitError } from "./emnify/rate-limit.ts";
 
 const app = new Hono();
 app.use("*", logger(console.log));
@@ -102,7 +103,22 @@ function getEmnifyToken(): Promise<string> {
   return emnifyAuth.getToken();
 }
 
-async function emnifyFetch(path: string, options: RequestInit = {}, baseUrl = EMNIFY_BASE) {
+// Shared cooldown after a 429 on a data call — see emnify/rate-limit.ts.
+const emnifyRate = createEmnifyRateGate({ store: { get: kv.get, set: kv.set } });
+
+/**
+ * Calls the emnify API. While a 429 cooldown is active, calls fail fast
+ * without reaching emnify, so the rate limit can clear. Pass
+ * `{ interactive: true }` for a single call a person is waiting on (sending an
+ * SMS, reading its history, resetting connectivity): it still goes out.
+ */
+async function emnifyFetch(
+  path: string,
+  options: RequestInit = {},
+  baseUrl = EMNIFY_BASE,
+  { interactive = false }: { interactive?: boolean } = {},
+) {
+  if (!interactive) await emnifyRate.assertOpen();
   const token = await getEmnifyToken();
   const res = await fetch(`${baseUrl}${path}`, {
     ...options,
@@ -113,6 +129,7 @@ async function emnifyFetch(path: string, options: RequestInit = {}, baseUrl = EM
     },
   });
   if (!res.ok) {
+    if (res.status === 429) await emnifyRate.record429(res.headers.get("Retry-After"));
     const text = await res.text();
     throw new Error(`emnify ${res.status}: ${text}`);
   }
@@ -1328,7 +1345,7 @@ app.delete("/make-server-ef736a01/emnify/endpoints/:id/connectivity", async (c) 
     const session = await requireAuth(c);
     if (!session) return c.json({ error: "Unauthorized" }, 401);
     const epId = c.req.param("id");
-    await emnifyFetch(`/endpoint/${epId}/connectivity`, { method: "DELETE" });
+    await emnifyFetch(`/endpoint/${epId}/connectivity`, { method: "DELETE" }, EMNIFY_BASE, { interactive: true });
     await logActivity("endpoint_reset_connectivity", `Connectivity reset for endpoint ${epId}`, { endpointId: epId, userId: session.userId });
     return c.json({ success: true });
   } catch (e: any) {
@@ -1351,7 +1368,7 @@ app.post("/make-server-ef736a01/emnify/endpoints/:id/sms", async (c) => {
     await emnifyFetch(`/endpoint/${epId}/sms`, {
       method: "POST",
       body: JSON.stringify({ source_address: sourceAddress, payload: message }),
-    });
+    }, EMNIFY_BASE, { interactive: true });
     await logActivity("sms_sent", `SMS enviado a endpoint ${epId}`, { endpointId: epId, userId: session.userId });
     return c.json({ success: true });
   } catch (e: any) {
@@ -1371,7 +1388,7 @@ app.get("/make-server-ef736a01/emnify/endpoints/:id/sms", async (c) => {
     const epId = c.req.param("id");
     const page    = parseInt(c.req.query("page")    || "1");
     const perPage = parseInt(c.req.query("per_page") || "50");
-    const res = await emnifyFetch(`/endpoint/${epId}/sms?page=${page}&per_page=${perPage}`);
+    const res = await emnifyFetch(`/endpoint/${epId}/sms?page=${page}&per_page=${perPage}`, {}, EMNIFY_BASE, { interactive: true });
     // emnify returns the list either as an array directly or inside .data
     const messages = Array.isArray(res.data)
       ? res.data
@@ -1594,11 +1611,23 @@ app.get("/make-server-ef736a01/emnify/data-usage", async (c) => {
     let timedOut = false;
     const timeoutHandle = setTimeout(() => { timedOut = true; }, 28000);
 
+    // emnify 429 (real or a cooldown fail-fast): the totals would be wrong, so
+    // the scan stops and nothing is cached; the catch below serves the old cache.
+    let rateLimited = false;
+    const usageFetch = (path: string) =>
+      emnifyFetch(path).catch((e: any) => {
+        if (isEmnifyRateLimitError(e) || /^emnify 429/.test(String(e?.message))) rateLimited = true;
+        throw e;
+      });
+    const assertNotRateLimited = () => {
+      if (rateLimited) throw new Error("emnify 429: consumo incompleto por límite de emnify, no se guarda en caché");
+    };
+
     try {
       // ── Paso 1: Obtener TODOS los endpoint IDs + TODAS las SIMs en PARALELO ──
       const [epListRes, simListRes] = await Promise.allSettled([
-        emnifyFetch("/endpoint?page=1&per_page=100"),
-        emnifyFetch("/sim?page=1&per_page=100"),
+        usageFetch("/endpoint?page=1&per_page=100"),
+        usageFetch("/sim?page=1&per_page=100"),
       ]);
 
       // Endpoints
@@ -1617,8 +1646,8 @@ app.get("/make-server-ef736a01/emnify/data-usage", async (c) => {
 
       // ── Paso 2: Paginar resto de endpoints Y SIMs en paralelo ─────────────
       const extraPages: Promise<any>[] = [];
-      for (let p = 2; p <= epPages;  p++) extraPages.push(emnifyFetch(`/endpoint?page=${p}&per_page=100`).catch(() => ({ data: [] })));
-      for (let p = 2; p <= simPages; p++) extraPages.push(emnifyFetch(`/sim?page=${p}&per_page=100`).catch(() => ({ data: [] })));
+      for (let p = 2; p <= epPages;  p++) extraPages.push(usageFetch(`/endpoint?page=${p}&per_page=100`).catch(() => ({ data: [] })));
+      for (let p = 2; p <= simPages; p++) extraPages.push(usageFetch(`/sim?page=${p}&per_page=100`).catch(() => ({ data: [] })));
 
       const pagesRes = await Promise.allSettled(extraPages);
 
@@ -1645,6 +1674,7 @@ app.get("/make-server-ef736a01/emnify/data-usage", async (c) => {
       console.log(`data-usage sims: online=${simOnline} disabled=${simDisabled} offline=${simOffline} total=${allSimsFull.length}`);
 
       if (timedOut) throw new Error("timeout_after_pagination");
+      assertNotRateLimited();
 
       // ── Paso 4: Stats de TODOS los endpoints (lotes de 50 paralelos) ──────
       const enabledIds = allEndpoints.map((e) => e.id).filter(Boolean);
@@ -1654,10 +1684,10 @@ app.get("/make-server-ef736a01/emnify/data-usage", async (c) => {
       let hourlyCount = 0;
 
       for (let i = 0; i < enabledIds.length; i += BATCH) {
-        if (timedOut) break;
+        if (timedOut || rateLimited) break;
         const batchRes = await Promise.allSettled(
           enabledIds.slice(i, i + BATCH).map((id) =>
-            emnifyFetch(`/endpoint/${id}/stats`).catch(() => null)
+            usageFetch(`/endpoint/${id}/stats`).catch(() => null)
           )
         );
         for (const r of batchRes) {
@@ -1687,6 +1717,8 @@ app.get("/make-server-ef736a01/emnify/data-usage", async (c) => {
           }
         }
       }
+
+      assertNotRateLimited();
 
       // Extrapolar si se cortó el tiempo
       const fraction = statsOk / Math.max(enabledIds.length, 1);
@@ -2485,7 +2517,11 @@ async function insertOrderHistory(
 const EMNIFY_MAX_CONCURRENCY = 6;
 const EMNIFY_RETRY_DELAYS_MS = [500, 1000, 2000];
 
-/** emnifyFetch con reintentos ante 429 / 5xx / fallo de red (espera creciente). */
+/**
+ * emnifyFetch con reintentos ante 5xx / fallo de red (espera creciente).
+ * Un 429 no se reintenta: emnifyFetch ya abrió una pausa compartida (ver
+ * emnify/rate-limit.ts) y reintentar solo sumaría llamadas al límite de emnify.
+ */
 async function emnifyFetchRetry(path: string, options: RequestInit = {}, baseUrl = EMNIFY_BASE) {
   for (let attempt = 0; ; attempt++) {
     try {
@@ -2493,9 +2529,9 @@ async function emnifyFetchRetry(path: string, options: RequestInit = {}, baseUrl
     } catch (e: any) {
       // Authentication failures (including a 429 cooldown) are not retried here:
       // retrying would hit /authenticate again and extend emnify's lockout.
-      if (isEmnifyAuthError(e)) throw e;
+      if (isEmnifyAuthError(e) || isEmnifyRateLimitError(e)) throw e;
       const status = Number(/emnify (\d{3})/.exec(String(e?.message))?.[1] ?? 0);
-      const retriable = status === 429 || status >= 500 || status === 0;
+      const retriable = status >= 500 || status === 0;
       if (!retriable || attempt >= EMNIFY_RETRY_DELAYS_MS.length) throw e;
       await new Promise((r) => setTimeout(r, EMNIFY_RETRY_DELAYS_MS[attempt]));
     }
@@ -2851,7 +2887,7 @@ app.post("/make-server-ef736a01/client/sims/:endpointId/sms", async (c) => {
     await emnifyFetch(`/endpoint/${endpointId}/sms`, {
       method: "POST",
       body: JSON.stringify({ source_address: "IoTPortal", payload: message }),
-    });
+    }, EMNIFY_BASE, { interactive: true });
 
     await logActivity("client_sms_sent", `SMS enviado por ${session.email} a SIM ${iccid}`, {
       clientId: session.clientId, iccid, endpointId,
@@ -2955,7 +2991,10 @@ app.get("/make-server-ef736a01/client/devices/:endpointId/stats", async (c) => {
           return c.json({ error: "Dispositivo no autorizado" }, 403);
         }
       }
-    } catch (_) {}
+    } catch (e) {
+      // A 429 cooldown must not skip the ownership check.
+      if (isEmnifyRateLimitError(e)) throw e;
+    }
 
     const now = new Date();
     const y = now.getUTCFullYear(), mo = now.getUTCMonth(), dd = now.getUTCDate();
@@ -3049,7 +3088,8 @@ app.get("/make-server-ef736a01/client/devices/:endpointId/sms", async (c) => {
 
     // Verify ownership via endpoint → iccid → chip KV
     try {
-      const { data: ep } = await emnifyFetch(`/endpoint/${endpointId}`);
+      // Interactive: during a 429 cooldown a failed lookup would skip this check.
+      const { data: ep } = await emnifyFetch(`/endpoint/${endpointId}`, {}, EMNIFY_BASE, { interactive: true });
       const iccid = ep?.sim?.iccid;
       if (iccid) {
         const chip = await kv.get(`chip:${iccid}`) || await kv.get(`chip:${addLuhnDigit(iccid)}`);
@@ -3059,7 +3099,7 @@ app.get("/make-server-ef736a01/client/devices/:endpointId/sms", async (c) => {
       }
     } catch (_) {}
 
-    const { data } = await emnifyFetch(`/endpoint/${endpointId}/sms?page=${page}&per_page=${perPage}`);
+    const { data } = await emnifyFetch(`/endpoint/${endpointId}/sms?page=${page}&per_page=${perPage}`, {}, EMNIFY_BASE, { interactive: true });
     const messages: any[] = Array.isArray(data) ? data : (data?.items ?? []);
     return c.json({ messages });
   } catch (e: any) {
@@ -3080,7 +3120,8 @@ app.post("/make-server-ef736a01/client/devices/:endpointId/reset-connectivity", 
 
     // Verify ownership
     try {
-      const { data: ep } = await emnifyFetch(`/endpoint/${endpointId}`);
+      // Interactive: during a 429 cooldown a failed lookup would skip this check.
+      const { data: ep } = await emnifyFetch(`/endpoint/${endpointId}`, {}, EMNIFY_BASE, { interactive: true });
       const iccid = ep?.sim?.iccid;
       if (iccid) {
         const chip = await kv.get(`chip:${iccid}`) || await kv.get(`chip:${addLuhnDigit(iccid)}`);
@@ -3093,7 +3134,7 @@ app.post("/make-server-ef736a01/client/devices/:endpointId/reset-connectivity", 
     await emnifyFetch(`/endpoint/${endpointId}`, {
       method: "PATCH",
       body: JSON.stringify({ connectivity: { status: { id: 0 } } }),
-    }, EMNIFY_PORTAL_BASE);
+    }, EMNIFY_PORTAL_BASE, { interactive: true });
 
     await logActivity("client_reset_connectivity", `Cliente ${session.email} restableció conexión del dispositivo ${endpointId}`, {
       clientId: session.clientId, endpointId,
