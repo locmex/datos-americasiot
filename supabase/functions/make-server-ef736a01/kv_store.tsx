@@ -11,6 +11,7 @@ CREATE TABLE kv_store_ef736a01 (
 
 // This file provides a simple key-value interface for storing Figma Make data. It should be adequate for most small-scale use cases.
 import { createClient } from "jsr:@supabase/supabase-js@2.49.8";
+import { fetchAllPages } from "./kv_paging.ts";
 
 const client = () => createClient(
   Deno.env.get("SUPABASE_URL"),
@@ -79,9 +80,17 @@ export const mdel = async (keys: string[]): Promise<void> => {
 // Search for key-value pairs by prefix.
 export const getByPrefix = async (prefix: string): Promise<any[]> => {
   const supabase = client()
-  const { data, error } = await supabase.from("kv_store_ef736a01").select("key, value").like("key", prefix + "%");
-  if (error) {
-    throw new Error(error.message);
-  }
-  return data?.map((d) => d.value) ?? [];
+  // Paged: an unpaged select is silently capped at 1000 rows by PostgREST.
+  return fetchAllPages(async (from, to) => {
+    const { data, error } = await supabase
+      .from("kv_store_ef736a01")
+      .select("key, value")
+      .like("key", prefix + "%")
+      .order("key", { ascending: true })
+      .range(from, to);
+    if (error) {
+      throw new Error(error.message);
+    }
+    return data?.map((d) => d.value) ?? [];
+  });
 };
